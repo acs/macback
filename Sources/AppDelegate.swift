@@ -101,12 +101,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         // Mark the entry whose wallpaper is currently on screen, so the menu
         // shows at a glance which one is active. The check re-evaluates every
-        // time the menu opens; while a store read is in flight (rare) nothing
-        // is marked.
-        if SystemWallpaper.isWallpaperCurrent(kind: .user) {
+        // time the menu opens, across all connected displays.
+        switch SystemWallpaper.currentShowingKind() {
+        case .user:
             user.state = .on
-        } else if SystemWallpaper.isWallpaperCurrent(kind: .corporate) {
+        case .corporate:
             corporate.state = .on
+        case nil:
+            break
         }
 
         menu.addItem(.separator())
@@ -202,6 +204,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     print("display \(index) (\(screen.localizedName)): error: \(error.localizedDescription)")
                 }
             }
+            print("active slot: \(SystemWallpaper.currentShowingKind()?.title ?? "none") | needs restore: \(SystemWallpaper.wallpaperNeedsRestore())")
             return 0
         }
 

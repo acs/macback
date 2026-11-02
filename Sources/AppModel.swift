@@ -206,6 +206,16 @@ final class AppModel: ObservableObject {
     func startRemembering() {
         guard rememberingTask == nil else { return }
 
+        // A deliberate "show me the corporate wallpaper" pause is meant for the
+        // session it was chosen in. On a fresh login (the login agent passes
+        // --login) whatever corporate wallpaper is up was put there by
+        // management software, not chosen by the user, so drop a pause left over
+        // from the previous session and let the wallpaper come back.
+        if CommandLine.arguments.contains("--login"), suppressAutoRestore {
+            suppressAutoRestore = false
+            Log.write("Cleared the corporate-wallpaper pause from the previous session.")
+        }
+
         rememberingTask = Task { [weak self] in
             // Give login-time wallpaper changes a moment to settle before the
             // first look, so a policy wallpaper applied at login is not caught
@@ -226,7 +236,7 @@ final class AppModel: ObservableObject {
         guard suppressAutoRestore else { return }
 
         DispatchQueue.global(qos: .utility).async { [weak self] in
-            let userWallpaperShowing = SystemWallpaper.isWallpaperCurrent(kind: .user)
+            let userWallpaperShowing = SystemWallpaper.currentShowingKind() == .user
             DispatchQueue.main.async {
                 guard let self, userWallpaperShowing, self.suppressAutoRestore else { return }
                 self.suppressAutoRestore = false

@@ -156,34 +156,53 @@ enum SystemWallpaper {
         return (kind, snapshot)
     }
 
-    /// True when the macOS store currently shows exactly the wallpaper saved in
-    /// the given slot.
-    static func isWallpaperCurrent(kind: SnapshotKind) -> Bool {
-        guard let snapshot = loadSnapshot(kind: kind),
-              let data = try? Data(contentsOf: storeURL),
-              let store = try? parseStore(data)
-        else {
-            return false
+    /// The wallpaper choice that is effective for each connected display right
+    /// now. Reading every connected display — rather than trusting the display
+    /// UUID frozen into a snapshot — is what keeps MacBack working when
+    /// monitors are plugged in or out: a snapshot taken on the built-in display
+    /// must not make the app blind to the corporate wallpaper that management
+    /// software puts on an external one.
+    private static func currentChoices() -> [Choice] {
+        guard let data = try? Data(contentsOf: storeURL),
+              let store = try? parseStore(data) else {
+            return []
         }
-        return matches(snapshot: snapshot, store: store)
+        return NSScreen.screens.compactMap { screen in
+            guard let uuid = displayUUID(for: screen) else { return nil }
+            return try? effectiveChoice(in: store, displayUUID: uuid)
+        }
     }
 
-    /// True when the wallpaper currently showing is a company-managed one and
-    /// the remembered user wallpaper is different — i.e. the user wallpaper
-    /// should be restored automatically.
-    static func wallpaperNeedsRestore() -> Bool {
-        guard loadSnapshot(kind: .user) != nil else { return false }
-        guard !isWallpaperCurrent(kind: .user) else { return false }
+    /// True when every connected display currently shows the wallpaper saved in
+    /// the given slot.
+    static func isWallpaperCurrent(kind: SnapshotKind) -> Bool {
+        guard let snapshot = loadSnapshot(kind: kind) else { return false }
+        return shownOnAllDisplays(snapshot: snapshot)
+    }
 
-        guard let data = try? Data(contentsOf: storeURL),
-              let store = try? parseStore(data),
-              let screen = NSScreen.main ?? NSScreen.screens.first,
-              let displayUUID = displayUUID(for: screen),
-              let choice = try? effectiveChoice(in: store, displayUUID: displayUUID)
-        else {
-            return false
+    private static func shownOnAllDisplays(snapshot: WallpaperSnapshot) -> Bool {
+        let choices = currentChoices()
+        guard !choices.isEmpty else { return false }
+        return choices.allSatisfy { matches(snapshot: snapshot, choice: $0) }
+    }
+
+    /// Which slot the wallpaper currently on the connected displays belongs to.
+    /// The corporate slot wins when any display is showing a company-managed
+    /// wallpaper.
+    static func currentShowingKind() -> SnapshotKind? {
+        let choices = currentChoices()
+        guard !choices.isEmpty else { return nil }
+        return choices.contains(where: isManaged) ? .corporate : .user
+    }
+
+    /// True when any connected display is showing a company-managed wallpaper
+    /// that is not the remembered user wallpaper — i.e. the user wallpaper
+    /// should be put back automatically.
+    static func wallpaperNeedsRestore() -> Bool {
+        guard let snapshot = loadSnapshot(kind: .user) else { return false }
+        return currentChoices().contains { choice in
+            isManaged(choice) && !matches(snapshot: snapshot, choice: choice)
         }
-        return isManaged(choice)
     }
 
     /// Saves the current wallpaper into its matching slot (user or corporate)
@@ -227,8 +246,11 @@ enum SystemWallpaper {
             throw SystemWallpaperError.storeUnreadable(storeURL.path)
         }
 
-        if let currentStore = try? parseStore(currentData),
-           matches(snapshot: snapshot, store: currentStore) {
+        // "Already current" must mean the wanted wallpaper is showing on every
+        // connected display, not merely that the snapshot's own display entry
+        // matches: a company wallpaper on another display still needs putting
+        // back.
+        if isWallpaperCurrent(kind: kind) {
             return .alreadyCurrent
         }
 
@@ -519,10 +541,7 @@ enum SystemWallpaper {
         return false
     }
 
-    private static func matches(snapshot: WallpaperSnapshot, store: [String: Any]) -> Bool {
-        guard let choice = try? effectiveChoice(in: store, displayUUID: snapshot.displayUUID) else {
-            return false
-        }
+    private static func matches(snapshot: WallpaperSnapshot, choice: Choice) -> Bool {
         guard choice.provider == snapshot.provider else { return false }
 
         if snapshot.provider == "com.apple.wallpaper.choice.image",
@@ -532,6 +551,13 @@ enum SystemWallpaper {
         }
 
         return configurationsEqual(snapshot.configuration, choice.configuration)
+    }
+
+    private static func matches(snapshot: WallpaperSnapshot, store: [String: Any]) -> Bool {
+        guard let choice = try? effectiveChoice(in: store, displayUUID: snapshot.displayUUID) else {
+            return false
+        }
+        return matches(snapshot: snapshot, choice: choice)
     }
 
     private static func configurationsEqual(_ lhs: Data, _ rhs: Data) -> Bool {
@@ -632,7 +658,7 @@ enum SystemWallpaper {
                     stableSince = Date()
                 }
                 if let stableDate = stableSince, Date().timeIntervalSince(stableDate) >= 0.75 {
-                    if let store = try? parseStore(data), matches(snapshot: snapshot, store: store) {
+                    if shownOnAllDisplays(snapshot: snapshot) {
                         return true
                     }
                     // The store is stable but still does not match. Keep
@@ -645,10 +671,8 @@ enum SystemWallpaper {
             }
         }
 
-        if let data = try? Data(contentsOf: storeURL),
-           let store = try? parseStore(data) {
-            return matches(snapshot: snapshot, store: store)
-        }
-        return false
+        // Verify against every connected display, so a display whose UUID the
+        // snapshot did not capture cannot make a real restore look failed.
+        return shownOnAllDisplays(snapshot: snapshot)
     }
 }
