@@ -2,9 +2,13 @@ import AppKit
 import CoreGraphics
 import Foundation
 
-/// A saved copy of macOS's wallpaper store. Restoring the store brings back the
-/// exact wallpaper choice, including aerial videos and dynamic wallpapers that
-/// `NSWorkspace` cannot apply by itself.
+/// A saved copy of macOS's wallpaper store, plus the wallpaper choice itself.
+///
+/// `desktop` is the part that is restored — the `Desktop` dictionary for the
+/// remembered wallpaper (its provider, configuration and files). `storeData` is
+/// the whole store as captured, kept for snapshots written by earlier versions
+/// and as the place the remembered choice is looked up in when `desktop` is
+/// missing.
 struct WallpaperSnapshot: Codable {
     var version: Int
     var capturedAt: Date
@@ -15,6 +19,9 @@ struct WallpaperSnapshot: Codable {
     var summary: String
     var imagePath: String?
     var looksManaged: Bool
+    /// The `Desktop` dictionary of the remembered wallpaper, as a binary plist.
+    /// Absent in snapshots written before version 2.
+    var desktop: Data?
 }
 
 enum SystemWallpaperError: LocalizedError {
@@ -22,6 +29,7 @@ enum SystemWallpaperError: LocalizedError {
     case noWallpaperFound
     case displayNotFound
     case snapshotMissing
+    case snapshotUnreadable
     case backupFailed(String)
     case agentRestartFailed
     case restoreRejected
@@ -36,6 +44,8 @@ enum SystemWallpaperError: LocalizedError {
             return "Could not identify the current display."
         case .snapshotMissing:
             return "No wallpaper of this kind is remembered yet. Show it in System Settings; MacBack saves it automatically."
+        case .snapshotUnreadable:
+            return "The remembered wallpaper could not be read. Set your wallpaper in System Settings so MacBack can save it again."
         case .backupFailed(let reason):
             return "Could not back up the current wallpaper store: \(reason)"
         case .agentRestartFailed:
@@ -81,6 +91,9 @@ enum SystemWallpaper {
         let sectionPath: String
         let lastSet: Date?
         let lastUse: Date?
+        /// The `Desktop` dictionary this choice came from: the wallpaper in the
+        /// exact form macOS stores it, so it can be re-applied elsewhere.
+        let desktop: [String: Any]
     }
 
     // MARK: Locations
@@ -142,7 +155,7 @@ enum SystemWallpaper {
         let kind: SnapshotKind = isManaged(choice) ? .corporate : .user
 
         let snapshot = WallpaperSnapshot(
-            version: 1,
+            version: 2,
             capturedAt: Date(),
             storeData: data,
             displayUUID: displayUUID,
@@ -150,7 +163,12 @@ enum SystemWallpaper {
             configuration: choice.configuration,
             summary: choice.summary,
             imagePath: choice.imageURL?.path,
-            looksManaged: kind == .corporate
+            looksManaged: kind == .corporate,
+            desktop: try? PropertyListSerialization.data(
+                fromPropertyList: choice.desktop,
+                format: .binary,
+                options: 0
+            )
         )
         try save(snapshot, kind: kind)
         return (kind, snapshot)
@@ -219,10 +237,16 @@ enum SystemWallpaper {
         let choice = try effectiveChoice(in: store, displayUUID: displayUUID)
 
         // One slot per wallpaper kind, so the corporate wallpaper can never
-        // overwrite the user snapshot and vice versa.
+        // overwrite the user snapshot and vice versa. Compare the wallpaper
+        // itself rather than the display it sits on: which display a wallpaper
+        // was captured on must not decide whether it needs saving again.
+        // A snapshot without the wallpaper's own record (written by an earlier
+        // version) is saved again, which also drops the stale store it carried.
         let kind: SnapshotKind = isManaged(choice) ? .corporate : .user
 
-        if let snapshot = loadSnapshot(kind: kind), matches(snapshot: snapshot, store: store) {
+        if let snapshot = loadSnapshot(kind: kind),
+           snapshot.desktop != nil,
+           matches(snapshot: snapshot, choice: choice) {
             return nil
         }
 
@@ -235,16 +259,124 @@ enum SystemWallpaper {
         return try? PropertyListDecoder().decode(WallpaperSnapshot.self, from: data)
     }
 
+    /// The UUIDs of the displays connected right now.
+    private static func connectedDisplayUUIDs() -> [String] {
+        var uuids: [String] = []
+        for screen in NSScreen.screens {
+            guard let uuid = displayUUID(for: screen), !uuids.contains(uuid) else { continue }
+            uuids.append(uuid)
+        }
+        return uuids
+    }
+
+    /// The remembered wallpaper as macOS stores it: the `Desktop` dictionary
+    /// that can be written into a display's section of the store. Snapshots
+    /// from version 2 carry it directly; older ones are searched for the choice
+    /// they recorded.
+    private static func desktop(of snapshot: WallpaperSnapshot) -> [String: Any]? {
+        if let data = snapshot.desktop,
+           let desktop = try? PropertyListSerialization.propertyList(
+               from: data,
+               options: [],
+               format: nil
+           ) as? [String: Any] {
+            return desktop
+        }
+        guard let store = try? parseStore(snapshot.storeData) else { return nil }
+        return desktop(in: store, matching: snapshot)
+    }
+
+    private static func desktop(
+        in store: [String: Any],
+        matching snapshot: WallpaperSnapshot
+    ) -> [String: Any]? {
+        var sections: [[String: Any]] = []
+
+        for (_, value) in store["Spaces"] as? [String: Any] ?? [:] {
+            guard let space = value as? [String: Any] else { continue }
+            for (_, display) in space["Displays"] as? [String: Any] ?? [:] {
+                if let display = display as? [String: Any] { sections.append(display) }
+            }
+            if let fallback = space["Default"] as? [String: Any] { sections.append(fallback) }
+        }
+        for (_, display) in store["Displays"] as? [String: Any] ?? [:] {
+            if let display = display as? [String: Any] { sections.append(display) }
+        }
+        if let systemDefault = store["SystemDefault"] as? [String: Any] {
+            sections.append(systemDefault)
+        }
+
+        for section in sections {
+            guard let desktop = section["Desktop"] as? [String: Any],
+                  let choice = makeChoice(from: desktop, path: "snapshot"),
+                  matches(snapshot: snapshot, choice: choice) else { continue }
+            return desktop
+        }
+        return nil
+    }
+
+    /// A copy of the given store with the wallpaper written onto every display
+    /// in `displayUUIDs`, plus the fallback entries so a display that has no
+    /// section of its own still gets it. Everything else — other displays,
+    /// other Spaces, macOS's own bookkeeping — is left as it is.
+    private static func applying(
+        desktop: [String: Any],
+        to store: [String: Any],
+        displayUUIDs: [String]
+    ) -> [String: Any] {
+        var store = store
+
+        var spaces = store["Spaces"] as? [String: Any] ?? [:]
+        var currentSpace = spaces[""] as? [String: Any] ?? [:]
+
+        var displays = currentSpace["Displays"] as? [String: Any] ?? [:]
+        for uuid in displayUUIDs {
+            var display = displays[uuid] as? [String: Any] ?? [:]
+            display["Desktop"] = desktop
+            displays[uuid] = display
+        }
+        currentSpace["Displays"] = displays
+
+        var fallback = currentSpace["Default"] as? [String: Any] ?? [:]
+        fallback["Desktop"] = desktop
+        currentSpace["Default"] = fallback
+
+        spaces[""] = currentSpace
+        store["Spaces"] = spaces
+
+        if var legacy = store["Displays"] as? [String: Any] {
+            for uuid in displayUUIDs {
+                var display = legacy[uuid] as? [String: Any] ?? [:]
+                display["Desktop"] = desktop
+                legacy[uuid] = display
+            }
+            store["Displays"] = legacy
+        }
+
+        var systemDefault = store["SystemDefault"] as? [String: Any] ?? [:]
+        systemDefault["Desktop"] = desktop
+        store["SystemDefault"] = systemDefault
+
+        return store
+    }
+
     static func restoreSnapshot(kind: SnapshotKind = .user) throws -> SystemWallpaperRestoreResult {
         guard let snapshot = loadSnapshot(kind: kind) else {
             throw SystemWallpaperError.snapshotMissing
         }
 
-        _ = try parseStore(snapshot.storeData)
+        // The wallpaper itself, in macOS's own form. Restoring writes this onto
+        // the displays that are connected *now*; it does not put back the whole
+        // store captured earlier, which would drag whatever company wallpaper
+        // another display happened to be showing at capture time back with it.
+        guard let desktop = desktop(of: snapshot) else {
+            throw SystemWallpaperError.snapshotUnreadable
+        }
 
         guard let currentData = try? Data(contentsOf: storeURL), !currentData.isEmpty else {
             throw SystemWallpaperError.storeUnreadable(storeURL.path)
         }
+        let currentStore = try parseStore(currentData)
 
         // "Already current" must mean the wanted wallpaper is showing on every
         // connected display, not merely that the snapshot's own display entry
@@ -254,13 +386,30 @@ enum SystemWallpaper {
             return .alreadyCurrent
         }
 
+        let targets = connectedDisplayUUIDs()
+        let restoredStore = applying(
+            desktop: desktop,
+            to: currentStore,
+            displayUUIDs: targets.isEmpty ? [snapshot.displayUUID] : targets
+        )
+        let restoredData: Data
+        do {
+            restoredData = try PropertyListSerialization.data(
+                fromPropertyList: restoredStore,
+                format: .binary,
+                options: 0
+            )
+        } catch {
+            throw SystemWallpaperError.storeUnreadable(storeURL.path)
+        }
+
         do {
             try currentData.write(to: backupURL, options: .atomic)
         } catch {
             throw SystemWallpaperError.backupFailed(error.localizedDescription)
         }
 
-        try snapshot.storeData.write(to: storeURL, options: .atomic)
+        try restoredData.write(to: storeURL, options: .atomic)
         try? FileManager.default.setAttributes(
             [.posixPermissions: 0o644],
             ofItemAtPath: storeURL.path
@@ -454,7 +603,8 @@ enum SystemWallpaper {
             summary: description.summary,
             sectionPath: path,
             lastSet: section["LastSet"] as? Date,
-            lastUse: section["LastUse"] as? Date
+            lastUse: section["LastUse"] as? Date,
+            desktop: section
         )
     }
 
@@ -551,13 +701,6 @@ enum SystemWallpaper {
         }
 
         return configurationsEqual(snapshot.configuration, choice.configuration)
-    }
-
-    private static func matches(snapshot: WallpaperSnapshot, store: [String: Any]) -> Bool {
-        guard let choice = try? effectiveChoice(in: store, displayUUID: snapshot.displayUUID) else {
-            return false
-        }
-        return matches(snapshot: snapshot, choice: choice)
     }
 
     private static func configurationsEqual(_ lhs: Data, _ rhs: Data) -> Bool {

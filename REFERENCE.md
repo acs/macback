@@ -57,13 +57,17 @@ restores is simply your own last personal wallpaper as seen while MacBack runs.
    outside `com.apple`, or with `Hexnode`/`MDM` in the provider or path) go to
    the *corporate* slot. Neither slot can be overwritten by the other kind.
 3. The watcher re-checks every ~10 seconds. Whenever any connected display is
-   showing a company-managed wallpaper, it writes the saved user wallpaper store
-   back to `~/Library/Application Support/com.apple.wallpaper/Store/Index.plist`
-   and restarts `WallpaperAgent`. It verifies the result across every connected
-   display and rolls the previous store back if macOS rejects it. Automatic
-   restores run at most once a minute, and are paused if you deliberately chose
-   the corporate wallpaper (then resume when your wallpaper is showing again;
-   the pause is dropped at the next login).
+   showing a company-managed wallpaper, it re-reads macOS's wallpaper store
+   (`~/Library/Application Support/com.apple.wallpaper/Store/Index.plist`) and
+   writes the remembered wallpaper onto every connected display, leaving other
+   displays and macOS's own bookkeeping alone. Restoring only the wallpaper —
+   rather than putting back a whole store captured earlier — is what keeps a
+   personal wallpaper from dragging an old company wallpaper back with it.
+   `WallpaperAgent` is then restarted, the result is verified across every
+   connected display, and the previous store is rolled back if macOS rejects
+   it. Automatic restores run at most once a minute, and are paused if you
+   deliberately chose the corporate wallpaper (then resume when your wallpaper
+   is showing again; the pause is dropped at the next login).
 4. It stays in the menu bar so you can restore manually or change settings.
 
 A per-user file lock keeps a second copy from running (for example when the login item
