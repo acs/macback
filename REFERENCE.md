@@ -59,15 +59,18 @@ restores is simply your own last personal wallpaper as seen while MacBack runs.
 3. The watcher re-checks every ~10 seconds. Whenever any connected display is
    showing a company-managed wallpaper, it re-reads macOS's wallpaper store
    (`~/Library/Application Support/com.apple.wallpaper/Store/Index.plist`) and
-   writes the remembered wallpaper onto every connected display, leaving other
-   displays and macOS's own bookkeeping alone. Restoring only the wallpaper —
-   rather than putting back a whole store captured earlier — is what keeps a
-   personal wallpaper from dragging an old company wallpaper back with it.
-   `WallpaperAgent` is then restarted, the result is verified across every
-   connected display, and the previous store is rolled back if macOS rejects
-   it. Automatic restores run at most once a minute, and are paused if you
-   deliberately chose the corporate wallpaper (then resume when your wallpaper
-   is showing again; the pause is dropped at the next login).
+   writes the remembered wallpaper onto every connected display, into both of
+   the store's slots: the desktop picture and the lock screen (macOS's `Idle`
+   choice), so locking the screen cannot go on showing the company wallpaper
+   either. Other displays and macOS's own bookkeeping are left alone. Restoring
+   only the wallpaper — rather than putting back a whole store captured earlier
+   — is what keeps a personal wallpaper from dragging an old company wallpaper
+   back with it. `WallpaperAgent` is then restarted, the desktop picture is
+   verified across every connected display, and the previous store is rolled
+   back if macOS rejects it. Automatic restores run at most once a minute, and
+   are paused if you deliberately chose the corporate wallpaper (then resume
+   when your wallpaper is showing again; the pause is dropped at the next
+   login).
 4. It stays in the menu bar so you can restore manually or change settings.
 
 A per-user file lock keeps a second copy from running (for example when the login item
@@ -89,7 +92,7 @@ Useful command-line flags:
 
 ```bash
 MacBack.app/Contents/MacOS/MacBack --apply                  # restore the saved user wallpaper now
-MacBack.app/Contents/MacOS/MacBack --print-system-wallpaper # show macOS's provider/choice per display, the active slot and whether a restore is needed (works for aerials)
+MacBack.app/Contents/MacOS/MacBack --print-system-wallpaper # show the provider/choice per display, the active slot, the lock-screen slot and whether a restore is needed (works for aerials)
 MacBack.app/Contents/MacOS/MacBack --restore-remembered     # restore the saved user wallpaper
 MacBack.app/Contents/MacOS/MacBack --restore-corporate      # restore the saved corporate wallpaper
 MacBack.app/Contents/MacOS/MacBack --install-agent          # enable start at login

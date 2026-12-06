@@ -19,8 +19,10 @@ struct WallpaperSnapshot: Codable {
     var summary: String
     var imagePath: String?
     var looksManaged: Bool
-    /// The `Desktop` dictionary of the remembered wallpaper, as a binary plist.
-    /// Absent in snapshots written before version 2.
+    /// The remembered wallpaper in macOS's own form — the `Desktop` dictionary,
+    /// as a binary plist. The same dictionary is written into both of a store
+    /// section's slots: `Desktop` and `Idle` (the lock screen). Absent in
+    /// snapshots written before version 2.
     var desktop: Data?
 }
 
@@ -175,40 +177,57 @@ enum SystemWallpaper {
     }
 
     /// The wallpaper choice that is effective for each connected display right
-    /// now. Reading every connected display — rather than trusting the display
-    /// UUID frozen into a snapshot — is what keeps MacBack working when
-    /// monitors are plugged in or out: a snapshot taken on the built-in display
-    /// must not make the app blind to the corporate wallpaper that management
-    /// software puts on an external one.
-    private static func currentChoices() -> [Choice] {
+    /// now, for either the desktop picture (`key: "Desktop"`) or the lock screen
+    /// (`key: "Idle"`). Reading every connected display — rather than trusting
+    /// the display UUID frozen into a snapshot — is what keeps MacBack working
+    /// when monitors are plugged in or out: a snapshot taken on the built-in
+    /// display must not make the app blind to the corporate wallpaper that
+    /// management software puts on an external one.
+    private static func currentChoices(for key: String = "Desktop") -> [Choice] {
         guard let data = try? Data(contentsOf: storeURL),
               let store = try? parseStore(data) else {
             return []
         }
         return NSScreen.screens.compactMap { screen in
             guard let uuid = displayUUID(for: screen) else { return nil }
-            return try? effectiveChoice(in: store, displayUUID: uuid)
+            return try? effectiveChoice(in: store, displayUUID: uuid, key: key)
         }
     }
 
     /// True when every connected display currently shows the wallpaper saved in
-    /// the given slot.
+    /// the given slot — on the desktop *and* on the lock screen. Requiring the
+    /// lock screen too is what makes a restore pin it, instead of reporting
+    /// "already showing" while the lock screen still holds the company
+    /// wallpaper.
     static func isWallpaperCurrent(kind: SnapshotKind) -> Bool {
         guard let snapshot = loadSnapshot(kind: kind) else { return false }
-        return shownOnAllDisplays(snapshot: snapshot)
+        guard shownOnAllDisplays(snapshot: snapshot) else { return false }
+
+        // Only when the lock-screen choice can be read at all: a store with no
+        // idle entries must not make every restore look necessary.
+        let idle = currentChoices(for: "Idle")
+        return idle.isEmpty || idle.allSatisfy { matches(snapshot: snapshot, choice: $0) }
     }
 
-    private static func shownOnAllDisplays(snapshot: WallpaperSnapshot) -> Bool {
-        let choices = currentChoices()
+    /// True when every connected display currently shows the wallpaper on one
+    /// slot of the store. Used for verification, so it stays on the desktop
+    /// picture: a lock screen macOS refuses to update must not make a good
+    /// desktop restore look failed.
+    private static func shownOnAllDisplays(
+        snapshot: WallpaperSnapshot,
+        key: String = "Desktop"
+    ) -> Bool {
+        let choices = currentChoices(for: key)
         guard !choices.isEmpty else { return false }
         return choices.allSatisfy { matches(snapshot: snapshot, choice: $0) }
     }
 
-    /// Which slot the wallpaper currently on the connected displays belongs to.
-    /// The corporate slot wins when any display is showing a company-managed
-    /// wallpaper.
-    static func currentShowingKind() -> SnapshotKind? {
-        let choices = currentChoices()
+    /// Which slot the wallpaper currently on the connected displays belongs to,
+    /// for the desktop picture (`key: "Desktop"`) or the lock screen
+    /// (`key: "Idle"`). The corporate slot wins when any display is showing a
+    /// company-managed wallpaper.
+    static func currentShowingKind(for key: String = "Desktop") -> SnapshotKind? {
+        let choices = currentChoices(for: key)
         guard !choices.isEmpty else { return nil }
         return choices.contains(where: isManaged) ? .corporate : .user
     }
@@ -270,23 +289,23 @@ enum SystemWallpaper {
     }
 
     /// The remembered wallpaper as macOS stores it: the `Desktop` dictionary
-    /// that can be written into a display's section of the store. Snapshots
-    /// from version 2 carry it directly; older ones are searched for the choice
-    /// they recorded.
-    private static func desktop(of snapshot: WallpaperSnapshot) -> [String: Any]? {
+    /// that can be written into a display's section of the store, for the
+    /// desktop picture and the lock screen alike. Snapshots from version 2
+    /// carry it directly; older ones are searched for the choice they recorded.
+    private static func wallpaper(of snapshot: WallpaperSnapshot) -> [String: Any]? {
         if let data = snapshot.desktop,
-           let desktop = try? PropertyListSerialization.propertyList(
+           let wallpaper = try? PropertyListSerialization.propertyList(
                from: data,
                options: [],
                format: nil
            ) as? [String: Any] {
-            return desktop
+            return wallpaper
         }
         guard let store = try? parseStore(snapshot.storeData) else { return nil }
-        return desktop(in: store, matching: snapshot)
+        return wallpaper(in: store, matching: snapshot)
     }
 
-    private static func desktop(
+    private static func wallpaper(
         in store: [String: Any],
         matching snapshot: WallpaperSnapshot
     ) -> [String: Any]? {
@@ -307,57 +326,82 @@ enum SystemWallpaper {
         }
 
         for section in sections {
-            guard let desktop = section["Desktop"] as? [String: Any],
-                  let choice = makeChoice(from: desktop, path: "snapshot"),
+            guard let picture = section["Desktop"] as? [String: Any],
+                  let choice = makeChoice(from: picture, path: "snapshot"),
                   matches(snapshot: snapshot, choice: choice) else { continue }
-            return desktop
+            return picture
         }
         return nil
     }
 
     /// A copy of the given store with the wallpaper written onto every display
-    /// in `displayUUIDs`, plus the fallback entries so a display that has no
-    /// section of its own still gets it. Everything else — other displays,
-    /// other Spaces, macOS's own bookkeeping — is left as it is.
+    /// in `displayUUIDs` — as the desktop picture *and* as the lock-screen
+    /// (idle) picture, so the lock screen cannot go on showing the company
+    /// wallpaper — plus the fallback entries so a display with no section of
+    /// its own still gets it. Everything else — other displays, other Spaces,
+    /// macOS's own bookkeeping — is left as it is.
     private static func applying(
-        desktop: [String: Any],
+        wallpaper: [String: Any],
         to store: [String: Any],
         displayUUIDs: [String]
     ) -> [String: Any] {
         var store = store
-
-        var spaces = store["Spaces"] as? [String: Any] ?? [:]
-        var currentSpace = spaces[""] as? [String: Any] ?? [:]
-
-        var displays = currentSpace["Displays"] as? [String: Any] ?? [:]
-        for uuid in displayUUIDs {
-            var display = displays[uuid] as? [String: Any] ?? [:]
-            display["Desktop"] = desktop
-            displays[uuid] = display
-        }
-        currentSpace["Displays"] = displays
-
-        var fallback = currentSpace["Default"] as? [String: Any] ?? [:]
-        fallback["Desktop"] = desktop
-        currentSpace["Default"] = fallback
-
-        spaces[""] = currentSpace
-        store["Spaces"] = spaces
+        store["Spaces"] = applying(wallpaper: wallpaper, toSpace: store["Spaces"], displayUUIDs: displayUUIDs)
 
         if var legacy = store["Displays"] as? [String: Any] {
             for uuid in displayUUIDs {
-                var display = legacy[uuid] as? [String: Any] ?? [:]
-                display["Desktop"] = desktop
-                legacy[uuid] = display
+                legacy[uuid] = picturing(legacy[uuid] as? [String: Any] ?? [:], with: wallpaper)
             }
             store["Displays"] = legacy
         }
 
-        var systemDefault = store["SystemDefault"] as? [String: Any] ?? [:]
-        systemDefault["Desktop"] = desktop
-        store["SystemDefault"] = systemDefault
+        store["SystemDefault"] = picturing(
+            store["SystemDefault"] as? [String: Any] ?? [:],
+            with: wallpaper
+        )
+
+        // `AllSpacesAndDisplays` holds the "show on all Spaces" choice. Only its
+        // idle (lock screen) entry is set: adding a desktop entry there would
+        // outrank every per-display choice on the next look.
+        if var allSpaces = store["AllSpacesAndDisplays"] as? [String: Any] {
+            allSpaces["Idle"] = wallpaper
+            store["AllSpacesAndDisplays"] = allSpaces
+        }
 
         return store
+    }
+
+    private static func applying(
+        wallpaper: [String: Any],
+        toSpace spacesValue: Any?,
+        displayUUIDs: [String]
+    ) -> [String: Any] {
+        var spaces = spacesValue as? [String: Any] ?? [:]
+        var currentSpace = spaces[""] as? [String: Any] ?? [:]
+
+        var displays = currentSpace["Displays"] as? [String: Any] ?? [:]
+        for uuid in displayUUIDs {
+            displays[uuid] = picturing(displays[uuid] as? [String: Any] ?? [:], with: wallpaper)
+        }
+        currentSpace["Displays"] = displays
+        currentSpace["Default"] = picturing(
+            currentSpace["Default"] as? [String: Any] ?? [:],
+            with: wallpaper
+        )
+
+        spaces[""] = currentSpace
+        return spaces
+    }
+
+    /// The section with both of its wallpaper slots set to the given wallpaper.
+    private static func picturing(
+        _ section: [String: Any],
+        with wallpaper: [String: Any]
+    ) -> [String: Any] {
+        var section = section
+        section["Desktop"] = wallpaper
+        section["Idle"] = wallpaper
+        return section
     }
 
     static func restoreSnapshot(kind: SnapshotKind = .user) throws -> SystemWallpaperRestoreResult {
@@ -366,10 +410,11 @@ enum SystemWallpaper {
         }
 
         // The wallpaper itself, in macOS's own form. Restoring writes this onto
-        // the displays that are connected *now*; it does not put back the whole
-        // store captured earlier, which would drag whatever company wallpaper
-        // another display happened to be showing at capture time back with it.
-        guard let desktop = desktop(of: snapshot) else {
+        // the displays that are connected *now* — as the desktop picture and as
+        // the lock-screen picture — instead of putting back the whole store
+        // captured earlier, which would drag whatever company wallpaper another
+        // display happened to be showing at capture time back with it.
+        guard let wallpaper = wallpaper(of: snapshot) else {
             throw SystemWallpaperError.snapshotUnreadable
         }
 
@@ -379,16 +424,16 @@ enum SystemWallpaper {
         let currentStore = try parseStore(currentData)
 
         // "Already current" must mean the wanted wallpaper is showing on every
-        // connected display, not merely that the snapshot's own display entry
-        // matches: a company wallpaper on another display still needs putting
-        // back.
+        // connected display — desktop and lock screen alike — not merely that
+        // the snapshot's own display entry matches: a company wallpaper on
+        // another display still needs putting back.
         if isWallpaperCurrent(kind: kind) {
             return .alreadyCurrent
         }
 
         let targets = connectedDisplayUUIDs()
         let restoredStore = applying(
-            desktop: desktop,
+            wallpaper: wallpaper,
             to: currentStore,
             displayUUIDs: targets.isEmpty ? [snapshot.displayUUID] : targets
         )
@@ -470,9 +515,13 @@ enum SystemWallpaper {
         try data.write(to: snapshotURL(for: kind), options: .atomic)
     }
 
+    /// The choice effective for a display, for either of the store's two
+    /// wallpaper slots: `Desktop` (the desktop picture) or `Idle` (the lock
+    /// screen / screen saver).
     private static func effectiveChoice(
         in store: [String: Any],
-        displayUUID: String
+        displayUUID: String,
+        key: String = "Desktop"
     ) throws -> Choice {
         // Sections are consulted in the same order the system uses:
         // "Show on all Spaces", the current Space's per-display choice, the
@@ -495,7 +544,7 @@ enum SystemWallpaper {
 
         // "Show on all Spaces" lives in AllSpacesAndDisplays and takes precedence.
         if let all = store["AllSpacesAndDisplays"] as? [String: Any],
-           let choice = consider(all["Desktop"], path: "AllSpacesAndDisplays.Desktop") {
+           let choice = consider(all[key], path: "AllSpacesAndDisplays.\(key)") {
             return choice
         }
 
@@ -505,15 +554,15 @@ enum SystemWallpaper {
             if let displays = currentSpace["Displays"] as? [String: Any],
                let display = displays[displayUUID] as? [String: Any],
                let choice = consider(
-                   display["Desktop"],
-                   path: "Spaces[].Displays[\(displayUUID)].Desktop"
+                   display[key],
+                   path: "Spaces[].Displays[\(displayUUID)].\(key)"
                ) {
                 return choice
             }
             if let fallbackSection = currentSpace["Default"] as? [String: Any],
                let choice = consider(
-                   fallbackSection["Desktop"],
-                   path: "Spaces[].Default.Desktop"
+                   fallbackSection[key],
+                   path: "Spaces[].Default.\(key)"
                ) {
                 return choice
             }
@@ -522,16 +571,16 @@ enum SystemWallpaper {
         if let displays = store["Displays"] as? [String: Any],
            let display = displays[displayUUID] as? [String: Any],
            let choice = consider(
-               display["Desktop"],
-               path: "Displays[\(displayUUID)].Desktop"
+               display[key],
+               path: "Displays[\(displayUUID)].\(key)"
            ) {
             return choice
         }
 
         if let systemDefault = store["SystemDefault"] as? [String: Any],
            let choice = consider(
-               systemDefault["Desktop"],
-               path: "SystemDefault.Desktop"
+               systemDefault[key],
+               path: "SystemDefault.\(key)"
            ) {
             return choice
         }
@@ -546,8 +595,8 @@ enum SystemWallpaper {
                 if let displays = space["Displays"] as? [String: Any],
                    let display = displays[displayUUID] as? [String: Any],
                    let choice = makeChoice(
-                       from: display["Desktop"] as? [String: Any] ?? [:],
-                       path: "Spaces[\(spaceID)].Displays[\(displayUUID)].Desktop"
+                       from: display[key] as? [String: Any] ?? [:],
+                       path: "Spaces[\(spaceID)].Displays[\(displayUUID)].\(key)"
                    ),
                    choice.provider != "default" {
                     candidates.append(choice)
@@ -555,8 +604,8 @@ enum SystemWallpaper {
 
                 if let fallbackSection = space["Default"] as? [String: Any],
                    let choice = makeChoice(
-                       from: fallbackSection["Desktop"] as? [String: Any] ?? [:],
-                       path: "Spaces[\(spaceID)].Default.Desktop"
+                       from: fallbackSection[key] as? [String: Any] ?? [:],
+                       path: "Spaces[\(spaceID)].Default.\(key)"
                    ),
                    choice.provider != "default" {
                     candidates.append(choice)
