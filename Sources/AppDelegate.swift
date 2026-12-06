@@ -205,6 +205,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
             }
             print("active slot: \(SystemWallpaper.currentShowingKind()?.title ?? "none") | needs restore: \(SystemWallpaper.wallpaperNeedsRestore())")
+            print("lock screen slot: \(SystemWallpaper.currentShowingKind(for: "Idle")?.title ?? "none")")
             return 0
         }
 
