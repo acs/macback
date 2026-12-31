@@ -100,9 +100,15 @@ enum SystemWallpaper {
 
     // MARK: Locations
 
-    // Defaults key: set when the user deliberately restores the corporate
-    // wallpaper, which pauses auto-restore until the user wallpaper shows again.
-    static let suppressAutoRestoreDefaultsKey = "suppressAutoRestore"
+    // Defaults key: which wallpaper the user has chosen to keep in place —
+    // `SnapshotKind.user` for their own wallpaper (the default) or
+    // `SnapshotKind.corporate` for the company one. It is a setting in its own
+    // right: it survives a reboot and only changes when the user changes it.
+    static let wallpaperChoiceDefaultsKey = "wallpaperChoice"
+
+    // Defaults key used by earlier versions: a flag set when the user asked for
+    // the corporate wallpaper. Read once, to carry the choice over.
+    static let legacySuppressAutoRestoreDefaultsKey = "suppressAutoRestore"
 
     static var storeURL: URL {
         FileManager.default.homeDirectoryForCurrentUser

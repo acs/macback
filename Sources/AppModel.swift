@@ -40,11 +40,27 @@ final class AppModel: ObservableObject {
     private var lastAutoRestoreAt: Date?
     private var rememberingTask: Task<Void, Never>?
 
-    /// Set when the user deliberately restores the corporate wallpaper; the
-    /// watcher stops auto-restoring until the user wallpaper is showing again.
-    private var suppressAutoRestore: Bool {
-        get { defaults.bool(forKey: SystemWallpaper.suppressAutoRestoreDefaultsKey) }
-        set { defaults.set(newValue, forKey: SystemWallpaper.suppressAutoRestoreDefaultsKey) }
+    /// The wallpaper the user has chosen to keep in place: their own by
+    /// default, the company's until they say otherwise. This is a setting in
+    /// its own right — the menu's tick shows *this*, not what happens to be on
+    /// screen, and it survives a reboot. Only the menu (or the command line)
+    /// changes it; nothing the system or the company's software does to the
+    /// visible wallpaper moves it.
+    ///
+    /// Read from preferences on every use, so a change made by another process
+    /// (the `--restore-corporate` flag, say) is picked up straight away, the
+    /// same way it was before there was a choice to speak of.
+    var wallpaperChoice: SnapshotKind {
+        get {
+            guard let raw = defaults.string(forKey: SystemWallpaper.wallpaperChoiceDefaultsKey),
+                  let choice = SnapshotKind(rawValue: raw) else {
+                return .user
+            }
+            return choice
+        }
+        set {
+            defaults.set(newValue.rawValue, forKey: SystemWallpaper.wallpaperChoiceDefaultsKey)
+        }
     }
 
     init(defaults: UserDefaults = .standard) {
@@ -55,6 +71,18 @@ final class AppModel: ObservableObject {
             ?? (defaults.object(forKey: Keys.legacyLastAppliedAt) as? Date)
         lastRestoreName = defaults.string(forKey: Keys.lastRestoreName)
             ?? defaults.string(forKey: Keys.legacyLastAppliedName)
+
+        // Earlier versions recorded the choice as a flag set when the corporate
+        // wallpaper was asked for. A copy of that version may still be the one
+        // running while an update lands, so while that flag is present it wins;
+        // then it is dropped and the choice stands on its own.
+        if defaults.object(forKey: SystemWallpaper.legacySuppressAutoRestoreDefaultsKey) != nil {
+            let legacyCorporate = defaults.bool(
+                forKey: SystemWallpaper.legacySuppressAutoRestoreDefaultsKey
+            )
+            wallpaperChoice = legacyCorporate ? .corporate : .user
+            defaults.removeObject(forKey: SystemWallpaper.legacySuppressAutoRestoreDefaultsKey)
+        }
 
         // Timing settings are gone; reactive watching replaced them.
         defaults.removeObject(forKey: Keys.legacyDelaySeconds)
@@ -74,10 +102,23 @@ final class AppModel: ObservableObject {
 
     // MARK: Restoring
 
+    /// Changes which wallpaper the user wants to keep — what the two menu
+    /// entries stand for — and puts it in place. The choice is remembered
+    /// across launches, so a reboot keeps showing the wallpaper that was
+    /// chosen.
+    func select(kind: SnapshotKind, reason: String = "menu") {
+        if wallpaperChoice != kind {
+            wallpaperChoice = kind
+            Log.write("Wallpaper choice set to the \(kind.title) wallpaper [\(reason)].")
+        }
+        restoreNow(kind: kind, reason: reason)
+    }
+
     /// Restores the remembered wallpaper of the given kind now. Works for
-    /// still images, dynamic wallpapers and aerial videos alike: the saved copy
-    /// of macOS's wallpaper store is written back and macOS's wallpaper engine
-    /// re-applies the exact choice, which can make the desktop redraw once.
+    /// still images, dynamic wallpapers and aerial videos alike: the remembered
+    /// wallpaper is written onto the connected displays of macOS's own store
+    /// and the wallpaper engine is restarted, which can make the desktop redraw
+    /// once.
     func restoreNow(kind: SnapshotKind = .user, reason: String = "manual") {
         if restoreInProgress {
             // A restore usually takes a couple of seconds. When the user
@@ -103,13 +144,6 @@ final class AppModel: ObservableObject {
         restoreInProgress = true
         statusText = "Restoring \(kind.title) wallpaper \(snapshot.summary)…"
         Log.write("Restoring \(kind.title) wallpaper '\(snapshot.summary)' (provider \(snapshot.provider)) [\(reason)]")
-
-        if kind == .corporate {
-            // The user asked for the corporate wallpaper on purpose; the
-            // watcher must not undo that until the user wallpaper shows again.
-            suppressAutoRestore = true
-            Log.write("Paused automatic restore until the user wallpaper is showing again.")
-        }
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             var result: SystemWallpaperRestoreResult?
@@ -174,11 +208,11 @@ final class AppModel: ObservableObject {
     }
 
     /// Restores the saved user wallpaper if the company wallpaper is showing.
-    /// Runs at most once per cooldown period and pauses while the user has
-    /// deliberately chosen the corporate wallpaper.
+    /// Runs at most once per cooldown period, and only for as long as the user
+    /// still wants their own wallpaper.
     private func maybeAutoRestore(reason: String) {
         guard !restoreInProgress else { return }
-        guard !suppressAutoRestore else { return }
+        guard wallpaperChoice == .user else { return }
         if let last = lastAutoRestoreAt,
            Date().timeIntervalSince(last) < Self.autoRestoreCooldown {
             return
@@ -201,20 +235,10 @@ final class AppModel: ObservableObject {
     /// - remembers the current wallpaper into its matching slot (user or
     ///   corporate), and
     /// - restores the user wallpaper whenever the company wallpaper is showing,
-    ///   unless the user deliberately chose it (suppressed) or a restore just
-    ///   happened (cooldown).
+    ///   as long as that is the wallpaper the user chose, and a restore has not
+    ///   just happened (cooldown).
     func startRemembering() {
         guard rememberingTask == nil else { return }
-
-        // A deliberate "show me the corporate wallpaper" pause is meant for the
-        // session it was chosen in. On a fresh login (the login agent passes
-        // --login) whatever corporate wallpaper is up was put there by
-        // management software, not chosen by the user, so drop a pause left over
-        // from the previous session and let the wallpaper come back.
-        if CommandLine.arguments.contains("--login"), suppressAutoRestore {
-            suppressAutoRestore = false
-            Log.write("Cleared the corporate-wallpaper pause from the previous session.")
-        }
 
         rememberingTask = Task { [weak self] in
             // Give login-time wallpaper changes a moment to settle before the
@@ -224,23 +248,7 @@ final class AppModel: ObservableObject {
             while !Task.isCancelled {
                 self?.refreshRememberedWallpaper(reason: "automatic")
                 self?.maybeAutoRestore(reason: "automatic")
-                self?.rearmSuppressionIfNeeded()
                 try? await Task.sleep(nanoseconds: 10_000_000_000)
-            }
-        }
-    }
-
-    /// Clears the deliberate-corporate suppression once the user wallpaper is
-    /// showing again.
-    private func rearmSuppressionIfNeeded() {
-        guard suppressAutoRestore else { return }
-
-        DispatchQueue.global(qos: .utility).async { [weak self] in
-            let userWallpaperShowing = SystemWallpaper.currentShowingKind() == .user
-            DispatchQueue.main.async {
-                guard let self, userWallpaperShowing, self.suppressAutoRestore else { return }
-                self.suppressAutoRestore = false
-                Log.write("User wallpaper is showing again; automatic restore re-armed.")
             }
         }
     }
