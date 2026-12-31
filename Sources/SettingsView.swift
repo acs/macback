@@ -16,7 +16,7 @@ struct SettingsView: View {
             Section {
                 Toggle("Start MacBack at login", isOn: launchBinding)
 
-                Text("MacBack watches the wallpaper continuously and puts your wallpaper back whenever the company wallpaper shows up — at login, after waking, or any other time. There is nothing to configure: pointing macOS at your wallpaper is all it needs.")
+                Text("MacBack watches the wallpaper continuously and puts your wallpaper back whenever the company wallpaper shows up — at login, after waking, or any other time. The menu-bar menu is where you say which wallpaper you want; pointing macOS at your wallpaper is all MacBack needs to learn it.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)

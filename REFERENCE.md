@@ -33,19 +33,24 @@ therefore login, which is what MacBack hooks into using a per-user LaunchAgent.
 
 Click the arrow icon in the menu bar → **Settings…**
 
-- **Start MacBack at login** – installs/removes the LaunchAgent. That is the
-  only setting there is: wallpaper watching and restoring are automatic, with
-  no delays to configure.
-- **Set User Wallpaper / Set Corporate Wallpaper** – menu entries that restore
-  whichever saved wallpaper you need right now. Both are captured
-  automatically while active; the settings window only shows what is saved.
+- **Start MacBack at login** – installs/removes the LaunchAgent. Wallpaper
+  watching and restoring are automatic, with no delays to configure.
+- **Set User Wallpaper / Set Corporate Wallpaper** – the menu-bar entries that
+  state which wallpaper you want to keep. The tick shows *your choice*, not what
+  happens to be on screen, so it no longer moves to Corporate when the company's
+  wallpaper appears behind your back. Choosing one puts it in place at once.
+  **The choice survives a reboot** and changes only when you change it: if you
+  choose the corporate wallpaper, that is what stays until you choose yours
+  again. Both wallpapers are captured automatically while they are active; the
+  settings window only shows what is saved.
 - **About MacBack** – last menu entry; shows the app description and the
   open-source project home at <https://github.com/acs/macback>.
 - **Open Wallpaper Settings…** – in the settings window; opens the system
   wallpaper pane so you can pick your personal wallpaper there.
 
-There is deliberately no wallpaper *selection* in the app: the wallpaper it
-restores is simply your own last personal wallpaper as seen while MacBack runs.
+There is deliberately no wallpaper *selection* in the app: the personal
+wallpaper MacBack keeps is simply your own last personal wallpaper as seen while
+MacBack runs.
 
 ## How it works
 
@@ -68,9 +73,8 @@ restores is simply your own last personal wallpaper as seen while MacBack runs.
    back with it. `WallpaperAgent` is then restarted, the desktop picture is
    verified across every connected display, and the previous store is rolled
    back if macOS rejects it. Automatic restores run at most once a minute, and
-   are paused if you deliberately chose the corporate wallpaper (then resume
-   when your wallpaper is showing again; the pause is dropped at the next
-   login).
+   only while the wallpaper you chose is your own; choose the corporate
+   wallpaper and MacBack leaves it alone until you choose yours again.
 4. It stays in the menu bar so you can restore manually or change settings.
 
 A per-user file lock keeps a second copy from running (for example when the login item
@@ -92,7 +96,7 @@ Useful command-line flags:
 
 ```bash
 MacBack.app/Contents/MacOS/MacBack --apply                  # restore the saved user wallpaper now
-MacBack.app/Contents/MacOS/MacBack --print-system-wallpaper # show the provider/choice per display, the active slot, the lock-screen slot and whether a restore is needed (works for aerials)
+MacBack.app/Contents/MacOS/MacBack --print-system-wallpaper # show the provider/choice per display, the active slot, the lock-screen slot, the wallpaper you have chosen and whether a restore is needed (works for aerials)
 MacBack.app/Contents/MacOS/MacBack --restore-remembered     # restore the saved user wallpaper
 MacBack.app/Contents/MacOS/MacBack --restore-corporate      # restore the saved corporate wallpaper
 MacBack.app/Contents/MacOS/MacBack --install-agent          # enable start at login
@@ -143,8 +147,9 @@ Create the `AC_PASSWORD` profile once with
 
 - The watcher reacts to what macOS is actually showing, so there are no delays
   to tune: it notices changes within ~10 seconds wherever they come from.
-  Automatic restores pause for a minute after one, and stay paused while your
-  deliberately chosen corporate wallpaper is on screen.
+  Automatic restores keep a minute between them, and stop entirely while the
+  wallpaper you chose is the corporate one: the choice is what MacBack goes by,
+  not what it happens to see.
 - If an MDM profile continuously re-applies the corporate wallpaper, the profile wins;
   MacBack can only restore when the profile is not actively overriding it.
 - Restoring writes macOS's private wallpaper store and restarts `WallpaperAgent`.

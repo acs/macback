@@ -99,16 +99,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         corporate.target = self
         menu.addItem(corporate)
 
-        // Mark the entry whose wallpaper is currently on screen, so the menu
-        // shows at a glance which one is active. The check re-evaluates every
-        // time the menu opens, across all connected displays.
-        switch SystemWallpaper.currentShowingKind() {
+        // Mark the wallpaper the user has chosen. This is the setting, not
+        // whatever happens to be on screen: the menu says what you want, so it
+        // no longer moves to Corporate every time the company's wallpaper
+        // appears behind your back.
+        switch AppModel.shared.wallpaperChoice {
         case .user:
             user.state = .on
         case .corporate:
             corporate.state = .on
-        case nil:
-            break
         }
 
         menu.addItem(.separator())
@@ -141,11 +140,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // MARK: Actions
 
     @objc private func restoreUserWallpaper() {
-        AppModel.shared.restoreNow(kind: .user, reason: "menu")
+        AppModel.shared.select(kind: .user, reason: "menu")
     }
 
     @objc private func restoreCorporateWallpaper() {
-        AppModel.shared.restoreNow(kind: .corporate, reason: "menu")
+        AppModel.shared.select(kind: .corporate, reason: "menu")
     }
 
     @objc private func showSettings() {
@@ -206,6 +205,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             print("active slot: \(SystemWallpaper.currentShowingKind()?.title ?? "none") | needs restore: \(SystemWallpaper.wallpaperNeedsRestore())")
             print("lock screen slot: \(SystemWallpaper.currentShowingKind(for: "Idle")?.title ?? "none")")
+            print("chosen wallpaper: \(AppModel.shared.wallpaperChoice.title)")
             return 0
         }
 
@@ -219,11 +219,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 print("error: \(SystemWallpaperError.snapshotMissing.localizedDescription)")
                 return 1
             }
-            if kind == .corporate {
-                // Pause auto-restore until the user wallpaper shows again, same
-                // as a menu restore would.
-                UserDefaults.standard.set(true, forKey: SystemWallpaper.suppressAutoRestoreDefaultsKey)
-            }
+            // Picking a wallpaper from the command line makes the same
+            // statement the menu makes: it sets which wallpaper the user wants,
+            // so the watcher of a running copy honours it.
+            UserDefaults.standard.set(
+                kind.rawValue,
+                forKey: SystemWallpaper.wallpaperChoiceDefaultsKey
+            )
             do {
                 switch try SystemWallpaper.restoreSnapshot(kind: kind) {
                 case .restored:
